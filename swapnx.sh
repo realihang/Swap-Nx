@@ -1219,13 +1219,13 @@ nxedit() {
                 echo -e "            \033[1;36mClient\033[0m:  connects through gateway (e.g. h200-1, h100-1)"
                 echo ""
                 echo -e "  \033[1;33mChanges\033[0m are written to ${_NX_INFO_FILE} immediately."
-                echo -e "  Re-source (\033[30msource ~/.script/nxpromap.sh\033[0m) to apply in current shell."
+                echo -e "  Re-source (\033[30msource ~/.script/swapnx.sh\033[0m) to apply in current shell."
                 echo ""
                 read -rp "  Press Enter to continue..." _dummy
                 ;;
             q|Q)
                 echo -e "  \033[30m▸ Exited. Re-source to apply changes:\033[0m"
-                echo -e "    \033[1;33msource ~/.script/nxpromap.sh\033[0m"
+                echo -e "    \033[1;33msource ~/.script/swapnx.sh\033[0m"
                 return 0
                 ;;
             *)

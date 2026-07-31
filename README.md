@@ -68,9 +68,9 @@ One command per task. Zero external dependencies beyond SSH + Python 3.
 ```bash
 git clone https://github.com/realihang/Swap-Nx.git
 mkdir -p ~/.script
-cp Swap-Nx/nxpromap.sh Swap-Nx/nxinit.sh ~/.script/
+cp Swap-Nx/swapnx.sh Swap-Nx/nxinit.sh ~/.script/
 bash ~/.script/nxinit.sh       # interactive setup wizard
-echo 'source ~/.script/nxpromap.sh' >> ~/.bashrc
+echo 'source ~/.script/swapnx.sh' >> ~/.bashrc
 source ~/.bashrc
 ```
 
@@ -236,9 +236,9 @@ Edit interactively with `nxedit`, or hand-edit the JSON directly.
 ```bash
 git clone https://github.com/realihang/Swap-Nx.git
 mkdir -p ~/.script
-cp Swap-Nx/nxpromap.sh Swap-Nx/nxinit.sh ~/.script/
+cp Swap-Nx/swapnx.sh Swap-Nx/nxinit.sh ~/.script/
 bash ~/.script/nxinit.sh       # 交互式配置向导
-echo 'source ~/.script/nxpromap.sh' >> ~/.bashrc
+echo 'source ~/.script/swapnx.sh' >> ~/.bashrc
 source ~/.bashrc
 ```
 
