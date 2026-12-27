@@ -1,261 +1,264 @@
 #!/usr/bin/env bash
 
-_NX_INFO_FILE="$(dirname "${BASH_SOURCE[0]}")/nx_info.json"
+_NX_INFO_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/nx_info.json"
 declare -A NX_SERVER_SSH_PORTS NX_SERVER_SSH_ADDR NX_SERVER_ROLE
 
-if [ -f "$_NX_INFO_FILE" ]; then
-    eval "$(python3 -c '
-import json, sys
-d = json.load(open(sys.argv[1]))
-u   = d.get("NX_SSH_USER", "")
-h   = d.get("NX_LOCAL_PROXY_HOST", "127.0.0.1")
-p   = str(d.get("NX_LOCAL_PROXY_PORT", "7890"))
-pts = " ".join(str(x) for x in d.get("NX_PROXY_PORTS", [1080,1081,1082,1083]))
-url = d.get("NX_TEST_URL", "https://www.google.com")
-gs  = str(d.get("NX_GATEWAY_SOCKS_PORT", "9999"))
-gh  = str(d.get("NX_GATEWAY_HTTP_PORT", "8998"))
-gc  = " ".join(str(x) for x in d.get("NX_GATEWAY_CLIENT_PORTS", [9998,9997,9996,9995]))
-gt  = d.get("NX_GATEWAY_TEST_URL", "https://www.baidu.com")
-ttl = str(d.get("NX_DEFAULT_TTL_HOURS", "12"))
-ssh = d.get("NX_SERVER_SSH_PORTS", {})
-for k, v in ssh.items():
-    if isinstance(v, list):
-        addr = v[0]
-        role = str(v[1]) if len(v) > 1 else "1"
-    else:
-        addr = str(v)
-        role = "1"
-    print("NX_SERVER_SSH_ADDR[\""+k+"\"]=\""+addr+"\"")
-    print("NX_SERVER_ROLE[\""+k+"\"]=\""+role+"\"")
-    print("NX_SERVER_SSH_PORTS[\""+k+"\"]=\""+addr+"\"")
-print("NX_SSH_USER=\""         + u    + "\"")
-print("NX_LOCAL_PROXY_HOST=\"" + h    + "\"")
-print("NX_LOCAL_PROXY_PORT=\"" + p    + "\"")
-print("NX_PROXY_PORTS=("       + pts  + ")")
-print("NX_TEST_URL=\""         + url  + "\"")
-print("NX_GATEWAY_SOCKS_PORT=" + gs)
-print("NX_GATEWAY_HTTP_PORT=" + gh)
-print("NX_GATEWAY_CLIENT_PORTS=(" + gc + ")")
-print("NX_GATEWAY_TEST_URL=\"" + gt + "\"")
-print("NX_DEFAULT_TTL_HOURS=" + ttl)
-' "$_NX_INFO_FILE")" \
-    || echo -e "\033[0;31m✘ Config parse failed: ${_NX_INFO_FILE}\033[0m" >&2
-else
-    echo -e "\033[0;31m✘ Config file not found: ${_NX_INFO_FILE}. Run nxinit.sh first.\033[0m" >&2
+_nx_load_config() {
+    local rows name address role
+    # Validate the entire file before assigning any shell variables.
+    rows=$(python3 - "$_NX_INFO_FILE" <<'PYEOF'
+import json
+import re
+import sys
+from urllib.parse import urlsplit
+
+
+def host(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", value
+    ):
+        raise ValueError("Invalid username, hostname or address")
+    return value
+
+
+def port(value: object) -> str:
+    raw = str(value)
+    if not re.fullmatch(r"[0-9]{1,5}", raw) or not 1 <= int(raw) <= 65535:
+        raise ValueError("Expected a port in 1..65535")
+    return str(int(raw))
+
+
+def ports(values: object) -> str:
+    if not isinstance(values, list) or not values:
+        raise ValueError("Expected a non-empty list of ports")
+    return " ".join(port(value) for value in values)
+
+
+def url(value: str) -> str:
+    parsed = urlsplit(value)
+    if (
+        not value.isprintable() or parsed.scheme not in ("http", "https")
+        or not parsed.hostname or value.startswith("-")
+    ):
+        raise ValueError("Expected an HTTP(S) URL")
+    return value
+
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        config = json.load(stream)
+    hours = str(config.get("NX_DEFAULT_TTL_HOURS", 12))
+    if not re.fullmatch(r"[0-9]{1,9}", hours):
+        raise ValueError("TTL must be a non-negative integer in hours")
+
+    print(host(config["NX_SSH_USER"]))
+    print(host(config.get("NX_LOCAL_PROXY_HOST", "127.0.0.1")))
+    print(port(config.get("NX_LOCAL_PROXY_PORT", 7890)))
+    print(ports(config.get("NX_PROXY_PORTS", [1080, 1081, 1082, 1083])))
+    print(url(config.get("NX_TEST_URL", "https://www.google.com")))
+    print(port(config.get("NX_GATEWAY_SOCKS_PORT", 9999)))
+    print(port(config.get("NX_GATEWAY_HTTP_PORT", 8998)))
+    defaults = [9998, 9997, 9996, 9995]
+    print(ports(config.get("NX_GATEWAY_CLIENT_PORTS", defaults)))
+    print(url(config.get("NX_GATEWAY_TEST_URL", "https://www.baidu.com")))
+    print(int(hours))
+    for name, entry in config.get("NX_SERVER_SSH_PORTS", {}).items():
+        # v1 stored only the address. Older lists may omit the role.
+        fields = entry if isinstance(entry, list) else [entry]
+        if len(fields) not in (1, 2):
+            raise ValueError("Invalid server entry")
+        address, ssh_port = fields[0].rsplit(":", 1)
+        role = str(fields[1]) if len(fields) == 2 else "1"
+        if role not in ("0", "1"):
+            raise ValueError("Invalid server role")
+        print(host(name), f"{host(address)}:{port(ssh_port)}", role)
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    sys.exit(f"Configuration error: {exc}")
+PYEOF
+    ) || return 1
+    NX_SERVER_SSH_PORTS=()
+    NX_SERVER_SSH_ADDR=()
+    NX_SERVER_ROLE=()
+    {
+        IFS= read -r NX_SSH_USER
+        IFS= read -r NX_LOCAL_PROXY_HOST
+        IFS= read -r NX_LOCAL_PROXY_PORT
+        IFS=' ' read -r -a NX_PROXY_PORTS
+        IFS= read -r NX_TEST_URL
+        IFS= read -r NX_GATEWAY_SOCKS_PORT
+        IFS= read -r NX_GATEWAY_HTTP_PORT
+        IFS=' ' read -r -a NX_GATEWAY_CLIENT_PORTS
+        IFS= read -r NX_GATEWAY_TEST_URL
+        IFS= read -r NX_DEFAULT_TTL_HOURS
+        while IFS=' ' read -r name address role; do
+            NX_SERVER_SSH_ADDR["$name"]="$address"
+            NX_SERVER_ROLE["$name"]="$role"
+            # Retain the public address map for callers using the v1 API.
+            # shellcheck disable=SC2034
+            NX_SERVER_SSH_PORTS["$name"]="$address"
+        done
+    } <<< "$rows"
+}
+
+if ! _nx_load_config; then
+    printf 'Check %s or run nxinit.sh first.\n' "$_NX_INFO_FILE" >&2
+    if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then exit 1; fi
+    return 1
 fi
 
-export NX_ACTIVE_PROXY_PORT=""
-export NX_CUR_MAP_PORT=""
-export NX_CUR_MAP_TARGET=""
-export NXG_ACTIVE=""
-export NXG_MODE=""
-export NXG_PORT=""
-export NXG_GATEWAY=""
-export NXG_PROXY_MODE=""
-_NXG_TTL_PID=""
-_NXP_TTL_PID=""
-_NXM_TTL_PID=""
-_NXG_CONV_PID=""
-_NX_PREV_RX=0
-_NX_PREV_TX=0
-_NX_PREV_TS=0
+# Re-sourcing after editing the config should keep the shell's active jobs.
+if [[ -z "${_NX_INITIALIZED:-}" ]]; then
+    _NX_INITIALIZED=1
+    export NX_ACTIVE_PROXY_PORT=""
+    export NX_CUR_MAP_PORT=""
+    export NX_CUR_MAP_TARGET=""
+    export NXG_ACTIVE=""
+    export NXG_MODE=""
+    export NXG_PORT=""
+    export NXG_GATEWAY=""
+    export NXG_PROXY_MODE=""
+    _NXG_SSH_PID=""
+    _NXG_CONV_PID=""
+    _NXP_URL=""
+    _NXG_URL=""
+    _NX_PREV_RX=0
+    _NX_PREV_TX=0
+    _NX_PREV_TS=0
+fi
+
+# Snapshot the environment once, even when both proxy modes are in use.
+_nx_set_proxy() {
+    local mode="$1" url="$2"
+    if [[ -z "$_NXP_URL$_NXG_URL" ]]; then
+        _NX_OLD_HTTP="${http_proxy-}"
+        _NX_OLD_HTTPS="${https_proxy-}"
+        _NX_OLD_ALL="${ALL_PROXY-}"
+    fi
+    if [[ "$mode" == pc ]]; then
+        _NXP_URL="$url"
+    else
+        _NXG_URL="$url"
+    fi
+    url="${url:-${_NXP_URL:-$_NXG_URL}}"
+    if [[ -n "$url" ]]; then
+        export http_proxy="$url" https_proxy="$url" ALL_PROXY="$url"
+    else
+        if [[ -n "$_NX_OLD_HTTP" ]]; then export http_proxy="$_NX_OLD_HTTP"; else unset http_proxy; fi
+        if [[ -n "$_NX_OLD_HTTPS" ]]; then export https_proxy="$_NX_OLD_HTTPS"; else unset https_proxy; fi
+        if [[ -n "$_NX_OLD_ALL" ]]; then export ALL_PROXY="$_NX_OLD_ALL"; else unset ALL_PROXY; fi
+        unset _NX_OLD_HTTP _NX_OLD_HTTPS _NX_OLD_ALL
+    fi
+}
 
 _check_port() { ss -lnt | grep -q ":$1 "; }
 _check_net()  { curl -Is --connect-timeout 2 --max-time 3 "$NX_TEST_URL" >/dev/null 2>&1; }
 
 _nx_parse_ttl() {
-    local _raw="$1"
-    local _def_hrs="${NX_DEFAULT_TTL_HOURS:-12}"
-
-    if [ "$_raw" = "a" ] || [ "$_raw" = "0" ]; then
-        echo "0"; return
-    fi
-    if [ -z "$_raw" ]; then
-        echo $(( _def_hrs * 3600 )); return
-    fi
-    if [[ "$_raw" =~ ^([0-9]+)h$ ]]; then
-        echo $(( BASH_REMATCH[1] * 3600 ))
-    elif [[ "$_raw" =~ ^([0-9]+)m$ ]]; then
-        echo $(( BASH_REMATCH[1] * 60 ))
-    elif [[ "$_raw" =~ ^([0-9]+)s$ ]]; then
-        echo "${BASH_REMATCH[1]}"
-    elif [[ "$_raw" =~ ^[0-9]+$ ]]; then
-        echo $(( _raw * 3600 ))
+    local raw="${1:-${NX_DEFAULT_TTL_HOURS:-12}}" seconds
+    if [[ "$raw" == a ]]; then
+        echo 0
+    elif [[ "$raw" =~ ^([0-9]{1,9})([hms]?)$ ]]; then
+        seconds=$((10#${BASH_REMATCH[1]}))
+        case "${BASH_REMATCH[2]}" in
+            s) echo "$seconds" ;;
+            m) echo $((seconds * 60)) ;;
+            *) echo $((seconds * 3600)) ;;
+        esac
     else
-        echo "-1"
+        echo -1
     fi
 }
 
-_nx_silent_bg() {
-    local _cmd="$1" _var="$2" _pid
-    exec 3>&2 2>/dev/null
-    eval "$_cmd" &
-    _pid="$!"
-    exec 2>&3 3>&-
-    disown "$_pid" 2>/dev/null
-    printf -v "$_var" "%s" "$_pid"
+_nx_valid_port() {
+    [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
 }
 
-_nx_spawn_ttl() {
-    local _ttl="$1" _port="$2" _label="$3"
-    [ "$_ttl" -le 0 ] 2>/dev/null && return 0
-    local _h=$(( _ttl / 3600 )) _m=$(( (_ttl % 3600) / 60 ))
-    echo -e "  \033[30m⏳ ${_label}: auto-stop in ${_h}h${_m}m\033[0m"
-    local _wpid
-    _nx_silent_bg '{ sleep "$_ttl" && _kill_ssh_tunnel "$_port" 2>/dev/null && echo -e "\n\033[1;33m⏰ ${_label} auto-stopped (TTL expired)\033[0m"; }' '_wpid'
-    case "$_label" in
-        nxpon)   _NXP_TTL_PID="$_wpid" ;;
-        nxmon)   _NXM_TTL_PID="$_wpid" ;;
-        Gateway) _NXG_TTL_PID="$_wpid" ;;
-        Client)  _NXG_TTL_PID="$_wpid" ;;
-    esac
-}
-
-_nx_kill_ttl() {
-    local _label="$1" _pid=""
-    case "$_label" in
-        nxpon) _pid="$_NXP_TTL_PID"; _NXP_TTL_PID="" ;;
-        nxmon) _pid="$_NXM_TTL_PID"; _NXM_TTL_PID="" ;;
-        nxgon) _pid="$_NXG_TTL_PID"; _NXG_TTL_PID="" ;;
-    esac
-    [ -n "$_pid" ] && kill "$_pid" 2>/dev/null
-}
-
-_nx_clean_hist() {
-    local f="$HOME/.bash_history"
-    [ -f "$f" ] && sed -i '/^nx/d' "$f"
+# PC forwards belong to the user's local terminal. A remote sleep bounds
+# timed sessions without looking for unrelated processes on the server.
+_nx_forward_hint() {
+    local direction="$1" spec="$2" seconds="$3" ip ssh_port command
+    read -r ip ssh_port < <(_nx_self_addr) || return 1
+    command="ssh -o ExitOnForwardFailure=yes -p $ssh_port -$direction $spec"
+    if (( seconds > 0 )); then
+        command+=" -T $NX_SSH_USER@$ip sleep $seconds"
+    else
+        command+=" -N $NX_SSH_USER@$ip"
+    fi
+    _nx_hint_cmd "$command"
 }
 
 _nx_hint_cmd() {
     local cmd="$1"
-    echo -e "  \033[1;33m${cmd}\033[0m"
+    printf '  \033[1;33m%s\033[0m\n' "$cmd"
     local b64
-    b64=$(printf '%s' "$cmd" | base64 2>/dev/null) \
-        && printf '\033]52;c;%s\a' "$b64" 2>/dev/null \
-        && echo -e "  \033[30m(Copied to clipboard)\033[0m\n"
+    if [[ -t 1 ]] && b64=$(printf '%s' "$cmd" | base64 -w 0 2>/dev/null); then
+        printf '\033]52;c;%s\a' "$b64"
+    fi
 }
 
 _nx_self_addr() {
-    python3 -c '
-import json, sys
-d = json.load(open(sys.argv[1]))
-entry = d.get("NX_SERVER_SSH_PORTS", {}).get(sys.argv[2], "")
-if isinstance(entry, list):
-    addr = entry[0] if entry else ""
-else:
-    addr = str(entry) if entry else ""
-if addr and ":" in addr:
-    ip, port = addr.rsplit(":", 1)
-    print(ip + " " + port)
-else:
-    import subprocess
-    ips = subprocess.check_output(["hostname", "-I"]).decode().split()
-    print((ips[0] if ips else "127.0.0.1") + " 22")
-' "$_NX_INFO_FILE" "$(hostname)"
-}
-
-_find_ssh_tunnels() {
-    local port="$1"
-    ps aux | grep -E "ssh.*-[DNRL].*[ :]${port}[ :]" | grep -v grep
-}
-
-_find_all_user_tunnels() {
-    local user="${1:-$NX_SSH_USER}"
-    ps aux | grep -E "ssh.*-[DNRL].*(${user}@|localhost)" | grep -v grep
-}
-
-_nx_kill_other_tunnels() {
-    local _skip_port="$1" _other _pids _pid
-    _other=$(_find_all_user_tunnels | grep -v ":${_skip_port}")
-    [ -z "$_other" ] && return 0
-
-    echo -e "\n\033[1;37;41m Warning: Other SSH tunnels detected! \033[0m"
-    echo "$_other" | while read -r line; do echo -e "  \033[30m${line}\033[0m"; done
-    echo ""
-    read -p "Disconnect these tunnels? [y/N] " -n 1 -r
-    echo
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        _pids=$(echo "$_other" | awk '{print $2}')
-        for _pid in $_pids; do
-            kill "$_pid" 2>/dev/null && echo -e "\033[1;32m✔ Disconnected PID: ${_pid}\033[0m"
-        done
-    fi
-}
-
-_kill_ssh_tunnel() {
-    local port="$1"
-    local pids
-
-    pids=$(_find_ssh_tunnels "$port" | awk '{print $2}')
-
-    if [ -z "$pids" ]; then
-        return 1
-    fi
-
-    echo -e "\033[1;33m▸ Found SSH tunnel on :${port}, PID: ${pids}\033[0m"
-
-    for pid in $pids; do
-        if kill "$pid" 2>/dev/null; then
-            echo -e "\033[1;32m✔ SSH tunnel disconnected (PID: ${pid})\033[0m"
-        else
-            echo -e "\033[0;31m✘ Failed to kill process ${pid} (may need permission)\033[0m"
-        fi
-    done
-}
-
-_nxg_ensure_key() {
-    local _key="$HOME/.ssh/id_rsa"
-    local _pub="${_key}.pub"
-    if [ -f "$_key" ] && [ -f "$_pub" ]; then
-        chmod 600 "$_key" 2>/dev/null
-        chmod 644 "$_pub" 2>/dev/null
-        return 0
-    fi
-    echo -e "\033[1;33m▸ Generating SSH key pair...\033[0m"
-    ssh-keygen -t rsa -N "" -f "$_key" -q && \
-        { chmod 600 "$_key"; chmod 644 "$_pub"; \
-          echo -e "\033[1;32m✔ SSH key generated\033[0m"; } || \
-        { echo -e "\033[0;31m✘ SSH key generation failed\033[0m"; return 1; }
-}
-
-_nxg_ensure_local_auth() {
-    _nxg_ensure_key || return 1
-    if ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=no localhost true 2>/dev/null; then
-        return 0
-    fi
-    echo -e "\033[1;33m▸ Adding key to authorized_keys for localhost...\033[0m"
-    [ -d "$HOME/.ssh" ] || mkdir -p "$HOME/.ssh"
-    cat "$HOME/.ssh/id_rsa.pub" >> "$HOME/.ssh/authorized_keys" 2>/dev/null
-    chmod 700 "$HOME/.ssh" 2>/dev/null
-    chmod 600 "$HOME/.ssh/authorized_keys" 2>/dev/null
-    if ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=no localhost true 2>/dev/null; then
-        echo -e "\033[1;32m✔ Local key auth ready\033[0m"
+    local address="${NX_SERVER_SSH_ADDR[$(hostname)]:-}" ip
+    if [[ -n "$address" ]]; then
+        printf '%s %s\n' "${address%:*}" "${address##*:}"
     else
-        echo -e "\033[1;33m▸ Local key auth may still need password (sshd config?)\033[0m"
-        return 1
+        read -r ip _ < <(hostname -I) || return 1
+        printf '%s 22\n' "$ip"
     fi
 }
 
 _nxg_check_remote() {
-    local _ip="$1" _port="$2"
-    ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
-        -p "$_port" "${NX_SSH_USER}@${_ip}" true 2>/dev/null
+    ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
+        -p "$2" "${NX_SSH_USER}@$1" true
 }
 
-_nxg_try_copy_id() {
-    local _ip="$1" _port="$2"
-    echo -e "\033[1;33m▸ Attempting ssh-copy-id to ${_ip}:${_port}...\033[0m"
-    if command -v ssh-copy-id >/dev/null 2>&1; then
-        ssh-copy-id -o StrictHostKeyChecking=no -p "$_port" "${NX_SSH_USER}@${_ip}" 2>/dev/null && \
-            { echo -e "\033[1;32m✔ Key copied\033[0m"; return 0; }
+# Limit the lifetime of gateway processes, including the converter. Only
+# terminate running jobs started by this shell, never processes found by port.
+_nxg_start() {
+    local pid_var="$1" ttl="$2"
+    shift 2
+    if (( ttl > 0 )); then
+        timeout "$ttl" "$@" </dev/null &
+    else
+        "$@" </dev/null &
     fi
+    printf -v "$pid_var" '%s' "$!"
+}
+
+_nxg_stop() {
+    local pid="$1"
+    if [[ -n "$pid" ]] && jobs -p | grep -Fxq "$pid"; then
+        kill "$pid" 2>/dev/null || true
+    fi
+}
+
+_nxg_install_cleanup() {
+    if [[ -z "$(trap -p EXIT)" ]]; then
+        trap 'nxgoff >/dev/null 2>&1' EXIT
+        _NXG_EXIT_TRAP=$(trap -p EXIT)
+    fi
+}
+
+_nxg_forward() {
+    local ttl="$1" port="$2" attempt
+    shift 2
+    _nxg_start _NXG_SSH_PID "$ttl" ssh -N -o BatchMode=yes \
+        -o ServerAliveInterval=60 -o StrictHostKeyChecking=yes \
+        -o ExitOnForwardFailure=yes "$@"
+    for (( attempt = 0; attempt < 5; attempt++ )); do
+        sleep 1
+        kill -0 "$_NXG_SSH_PID" 2>/dev/null || break
+        _check_port "$port" && return 0
+    done
+    _nxg_stop "$_NXG_SSH_PID"
+    _NXG_SSH_PID=""
     return 1
 }
 
 nxpon() {
-    set +m
+    local _arg port
     local WAIT_MODE=1
-    local MODE="http"
+    local MODE="${_NXP_URL%%:*}"
+    MODE="${MODE:-http}"
     local _ttl_raw=""
 
     for _arg in "$@"; do
@@ -274,19 +277,20 @@ nxpon() {
     fi
 
     if [ -n "$NX_ACTIVE_PROXY_PORT" ]; then
-        echo -e "\033[1;33m▸ Proxy already active: http://127.0.0.1:$NX_ACTIVE_PROXY_PORT\033[0m"
-        return 0
+        if _check_port "$NX_ACTIVE_PROXY_PORT"; then
+            _nx_set_proxy pc "${MODE}://127.0.0.1:$NX_ACTIVE_PROXY_PORT"
+            echo -e "\033[1;33m▸ Proxy already active: $_NXP_URL\033[0m"
+            return 0
+        fi
+        nxpoff
     fi
-
-    local _self_ip _self_ssh_port
-    read -r _self_ip _self_ssh_port < <(_nx_self_addr)
 
     echo -e "\033[1mScanning proxy ports...\033[0m"
     local found_port="" suggest_port=""
     for port in "${NX_PROXY_PORTS[@]}"; do
         if _check_port "$port"; then
             if curl -Is --connect-timeout 2 --max-time 3 \
-                    --proxy "socks5h://127.0.0.1:$port" \
+                    --proxy "${MODE}://127.0.0.1:$port" \
                     "$NX_TEST_URL" >/dev/null 2>&1; then
                 found_port="$port"
                 printf "  :%-5s \033[1;32m✔ Available\033[0m\n" "$port"
@@ -305,7 +309,7 @@ nxpon() {
         if [ -n "$suggest_port" ]; then
             echo -e "\033[1;37;41m Warning: No active tunnel found! \033[0m"
             echo -e "Suggest using free port \033[1;33m:${suggest_port}\033[0m on your local PC:"
-            _nx_hint_cmd "ssh -N -R ${suggest_port}:${NX_LOCAL_PROXY_HOST}:${NX_LOCAL_PROXY_PORT} ${NX_SSH_USER}@${_self_ip} -p ${_self_ssh_port}"
+            _nx_forward_hint R "127.0.0.1:$suggest_port:$NX_LOCAL_PROXY_HOST:$NX_LOCAL_PROXY_PORT" "$_ttl_sec" || return 1
         else
             echo -e "\033[1;37;41m Warning: All proxy ports are occupied! \033[0m"
             echo -e "Add more ports to NX_PROXY_PORTS"
@@ -322,7 +326,7 @@ nxpon() {
                 for port in "${NX_PROXY_PORTS[@]}"; do
                     if echo "$_ss_out" | grep -q ":$port "; then
                         if curl -Is --connect-timeout 2 --max-time 3 \
-                                --proxy "socks5h://127.0.0.1:$port" \
+                                --proxy "${MODE}://127.0.0.1:$port" \
                                 "$NX_TEST_URL" >/dev/null 2>&1; then
                             found_port="$port"
                             printf "\r  :%-5s \033[1;32m✔ Tunnel ready\033[0m\n" "$port"
@@ -342,17 +346,8 @@ nxpon() {
 
     local P_URL="${MODE}://127.0.0.1:$found_port"
 
-    export _OLD_HTTP_PROXY="$http_proxy"
-    export _OLD_HTTPS_PROXY="$https_proxy"
-    export _OLD_ALL_PROXY="$ALL_PROXY"
     export NX_ACTIVE_PROXY_PORT="$found_port"
-    export http_proxy="$P_URL"
-    export https_proxy="$P_URL"
-    export ALL_PROXY="$P_URL"
-
-    trap 'nxpoff >/dev/null 2>&1' EXIT
-
-    _nx_spawn_ttl "$_ttl_sec" "$found_port" "nxpon"
+    _nx_set_proxy pc "$P_URL"
 
     echo ""
     [ "$found_port" != "${NX_PROXY_PORTS[0]}" ] && \
@@ -361,32 +356,9 @@ nxpon() {
 }
 
 nxpoff() {
-    local was_active="no"
-    local active_port="$NX_ACTIVE_PROXY_PORT"
-
-    _nx_kill_ttl "nxpon"
-
-    if [ -n "$http_proxy" ]; then
-        was_active="yes"
-        [ -n "$_OLD_HTTP_PROXY" ]  && export http_proxy="$_OLD_HTTP_PROXY"   || unset http_proxy
-        [ -n "$_OLD_HTTPS_PROXY" ] && export https_proxy="$_OLD_HTTPS_PROXY" || unset https_proxy
-        [ -n "$_OLD_ALL_PROXY" ]   && export ALL_PROXY="$_OLD_ALL_PROXY"     || unset ALL_PROXY
-        unset _OLD_HTTP_PROXY _OLD_HTTPS_PROXY _OLD_ALL_PROXY NX_ACTIVE_PROXY_PORT
-        trap - EXIT
-    fi
-
-    _nx_clean_hist
-
-    if [ -n "$active_port" ]; then
-        echo ""
-        if _find_ssh_tunnels "$active_port" >/dev/null; then
-            _kill_ssh_tunnel "$active_port"
-        fi
-
-        _nx_kill_other_tunnels "$active_port"
-    fi
-
-    if [ "$was_active" = "yes" ]; then
+    if [ -n "$NX_ACTIVE_PROXY_PORT" ]; then
+        _nx_set_proxy pc ""
+        NX_ACTIVE_PROXY_PORT=""
         echo -e "\033[1;35m✔ Proxy cleared\033[0m"
     else
         echo -e "\033[30m▸ No active proxy\033[0m"
@@ -394,18 +366,23 @@ nxpoff() {
 }
 
 nxmon() {
-    set +m
-    local _rmt_port="" _lcl_port="" _ttl_raw=""
-
+    local _rmt_port="" _lcl_port="" _ttl_raw="" _arg _ttl_sec
     for _arg in "$@"; do
-        case "$_arg" in
-            a) _ttl_raw="a" ;;
-            [0-9]*h|[0-9]*m|[0-9]*s) _ttl_raw="$_arg" ;;
-            [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]|6553[0-5]|655[0-2][0-9])
-                [ -z "$_rmt_port" ] && _rmt_port="$_arg" || _lcl_port="$_arg" ;;
-            *) echo -e "\033[1;33m▸ Invalid argument: $_arg\033[0m"; return 1 ;;
-        esac
+        if _nx_valid_port "$_arg" && [[ -z "$_lcl_port" ]]; then
+            if [[ -z "$_rmt_port" ]]; then
+                _rmt_port="$_arg"
+            else
+                _lcl_port="$_arg"
+            fi
+        elif [[ "$_arg" =~ ^([0-9]{1,9}[hms]|a)$ && -z "$_ttl_raw" ]]; then
+            _ttl_raw="$_arg"
+        else
+            printf 'Invalid argument: %s\n' "$_arg" >&2
+            return 1
+        fi
     done
+    _ttl_sec=$(_nx_parse_ttl "$_ttl_raw")
+    [[ "$_ttl_sec" != -1 ]] || return 1
 
     if [ -z "$_rmt_port" ]; then
         echo -e "\033[1;37mUsage: nxmon <remote-port> [local-port] [ttl]\033[0m"
@@ -423,35 +400,14 @@ nxmon() {
     echo -e "\n\033[1;37;45m Info: Port mapping set \033[0m"
     echo -e "Map: Remote:\033[1;32m${NX_CUR_MAP_PORT}\033[0m -> Local:\033[1;32m${NX_CUR_MAP_TARGET}\033[0m  Service: ${app_stat}"
     echo -e "Run this command on your local terminal:"
-    local _self_ip _self_ssh_port
-    read -r _self_ip _self_ssh_port < <(_nx_self_addr)
-    _nx_hint_cmd "ssh -N -L ${NX_CUR_MAP_TARGET}:127.0.0.1:${NX_CUR_MAP_PORT} ${NX_SSH_USER}@${_self_ip} -p ${_self_ssh_port}"
+    _nx_forward_hint L "127.0.0.1:$NX_CUR_MAP_TARGET:127.0.0.1:$NX_CUR_MAP_PORT" "$_ttl_sec"
 }
 
 nxmoff() {
-    local was_active="no"
-    local map_port="$NX_CUR_MAP_PORT"
-
-    _nx_kill_ttl "nxmon"
-
     if [ -n "$NX_CUR_MAP_PORT" ]; then
-        was_active="yes"
-        unset NX_CUR_MAP_PORT NX_CUR_MAP_TARGET
-    fi
-
-    _nx_clean_hist
-
-    if [ -n "$map_port" ]; then
-        echo ""
-        if _find_ssh_tunnels "$map_port" >/dev/null; then
-            _kill_ssh_tunnel "$map_port"
-        fi
-
-        _nx_kill_other_tunnels "$map_port"
-    fi
-
-    if [ "$was_active" = "yes" ]; then
-        echo -e "\033[1;35m✔ Port mapping cleared\033[0m"
+        NX_CUR_MAP_PORT=""
+        NX_CUR_MAP_TARGET=""
+        echo -e "\033[1;35m✔ Mapping cleared. Stop SSH with Ctrl+C on your PC.\033[0m"
     else
         echo -e "\033[30m▸ No active port mapping\033[0m"
     fi
@@ -463,21 +419,20 @@ nxrun() {
         return 1
     fi
 
-    local mode="http"
+    local mode=""
     case "$1" in socks5h|socks5|http) mode="$1"; shift ;; esac
 
-    nxpon "$mode" >/dev/null || { echo -e "\033[1;33m▸ Proxy not ready, command not executed\033[0m"; return 1; }
-
-    echo -e "\033[1;36m▸ Running:\033[0m $*"
-
-    trap 'nxpoff >/dev/null 2>&1; trap - INT TERM' INT TERM
-    "$@"
-    local ret=$?
-    trap - INT TERM
-
-    nxpoff >/dev/null
-    [ $ret -ne 0 ] && echo -e "\033[1;33m▸ Exit code: $ret\033[0m"
-    return $ret
+    if (( $# == 0 )); then
+        echo 'Missing command' >&2
+        return 1
+    fi
+    (
+        nxpon ${mode:+"$mode"} >/dev/null || {
+            echo 'Proxy not ready, command not executed' >&2
+            exit 1
+        }
+        "$@"
+    )
 }
 
 _nx_fmt_speed() {
@@ -557,7 +512,7 @@ _nx_traffic_section() {
     _down_str=$(_nx_fmt_speed "$_down")
 
     printf "\n"
-    printf "  ${C_B}Network Traffic${C_R}  ${C_GRY}(${_iface:-?})${C_R}${_eol}\n"
+    printf '  %b(%s)%b\n' "${C_B}Network Traffic${C_R}  ${C_GRY}" "${_iface:-?}" "${C_R}${_eol}"
     printf "%b${_eol}\n" "$DIV"
     printf "  ${C_YLW}↑${C_R} %-10s [%s]  %s${_eol}\n" "Upload:"   "$_up_bar"   "$_up_str"
     printf "  ${C_CYN}↓${C_R} %-10s [%s]  %s${_eol}\n" "Download:" "$_down_bar" "$_down_str"
@@ -607,7 +562,7 @@ _nxstatus_body() {
     printf "    %-6s %-21s\n" "Disk:" "$_disk_info (Home)"
 
     echo ""
-    printf "  ${C_B}GPU Status${C_R}\n"
+    printf '%b\n' "  ${C_B}GPU Status${C_R}"
     echo -e "$DIV"
 
     if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
@@ -626,13 +581,13 @@ _nxstatus_body() {
             gpu_count=$((gpu_count + 1))
         done < <(nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu --format=csv,noheader,nounits 2>/dev/null)
 
-        [ "$gpu_count" -eq 0 ] && printf "  ${C_GRY}- No GPU Detected -${C_R}\n"
+        [ "$gpu_count" -eq 0 ] && printf '%b\n' "  ${C_GRY}- No GPU Detected -${C_R}"
     else
-        printf "  ${C_RED}✗ NVML Error / Crash${C_R}\n"
+        printf '%b\n' "  ${C_RED}✗ NVML Error / Crash${C_R}"
     fi
 
     echo ""
-    printf "  ${C_B}Network & Proxy${C_R}\n"
+    printf '%b\n' "  ${C_B}Network & Proxy${C_R}"
     echo -e "$DIV"
 
     if [ -n "$http_proxy" ]; then
@@ -667,7 +622,7 @@ _nxstatus_body() {
     if [ "$_role" = "0" ]; then
         local _gs_port="${NX_GATEWAY_SOCKS_PORT:-9999}"
         if _check_port "$_gs_port"; then
-            printf "  ${C_GRN}✔${C_R} %-10s ${C_GRN}GATEWAY${C_R} (socks5h://0.0.0.0:%s)\033[K\n" "Gateway:" "$_gs_port"
+            printf "  ${C_GRN}✔${C_R} %-10s ${C_GRN}GATEWAY${C_R} (socks5h://127.0.0.1:%s)\033[K\n" "Gateway:" "$_gs_port"
         elif [ -n "$NXG_ACTIVE" ] && [ "$NXG_MODE" = "gateway" ]; then
             printf "  ${C_RED}✗${C_R} %-10s ${C_RED}DIED${C_R}   (port %s not listening)\033[K\n" "Gateway:" "$_gs_port"
         else
@@ -695,7 +650,7 @@ _nxstatus_body() {
     fi
 
     echo ""
-    printf "  ${C_B}Available Tools${C_R}\n"
+    printf '%b\n' "  ${C_B}Available Tools${C_R}"
     echo -e "$DIV"
     local tools_line="  "
     for tool in ss curl ssh git docker htop vim tmux; do
@@ -766,10 +721,11 @@ if op == "get":
 
 elif op == "set":
     raw = sys.argv[4] if len(sys.argv) > 4 else ""
-    try:
-        d[key] = json.loads(raw)
-    except (json.JSONDecodeError, ValueError):
+    if key in ("NX_SSH_USER", "NX_LOCAL_PROXY_HOST", "NX_TEST_URL",
+               "NX_GATEWAY_TEST_URL"):
         d[key] = raw
+    else:
+        d[key] = json.loads(raw)
     with open(f, "w") as fh:
         json.dump(d, fh, indent=4, ensure_ascii=False)
         fh.write("\n")
@@ -840,7 +796,7 @@ _nxedit_show_menu() {
     echo -e "\033[30m─────────────────── Complex Fields ────────────────────\033[0m"
 
     local _ssh_count
-    _ssh_count=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(len(d))" "${NXED_SSH_PORTS:-{}}" 2>/dev/null || echo "0")
+    _ssh_count=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(len(d))" "$NXED_SSH_PORTS" 2>/dev/null || echo "0")
     printf "  \033[1;33m11)\033[0m %-25s \033[1;36m%d servers\033[0m\n" "NX_SERVER_SSH_PORTS" "$_ssh_count"
 
     _nxedit_menu_footer
@@ -866,15 +822,31 @@ _nxedit_edit_simple() {
     _valid=1
     case "$_type" in
         port)
-            [[ "$_new" =~ ^[0-9]+$ ]] && (( _new >= 1 && _new <= 65535 )) || _valid=0 ;;
+            _nx_valid_port "$_new" || _valid=0 ;;
         number)
-            [[ "$_new" =~ ^[0-9]+(\.[0-9]+)?$ ]] || _valid=0 ;;
+            [[ "$_new" =~ ^(0|[1-9][0-9]{0,8})$ ]] || _valid=0 ;;
         ip)
             [[ "$_new" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || _valid=0 ;;
         url)
-            [[ "$_new" =~ ^https?:// ]] || _valid=0 ;;
+            python3 - "$_new" <<'PYEOF' || _valid=0
+import sys
+from urllib.parse import urlsplit
+
+address = sys.argv[1]
+try:
+    parsed = urlsplit(address)
+    if (
+        not address.isprintable()
+        or parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+    ):
+        sys.exit(1)
+except ValueError:
+    sys.exit(1)
+PYEOF
+            ;;
         string)
-            [ -n "$_new" ] || _valid=0 ;;
+            [[ "$_new" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || _valid=0 ;;
     esac
 
     if [ "$_valid" -eq 0 ]; then
@@ -889,8 +861,7 @@ _nxedit_edit_simple() {
 # ─── Array field editor (ports list) ────────────────────────────────────
 
 _nxedit_edit_array() {
-    local _key="$1" _label="$2" _current _json
-    _current=$(_nxedit_json get "$_key")
+    local _key="$1" _label="$2" _json
 
     while true; do
         _json=$(_nxedit_json get "$_key")
@@ -911,7 +882,7 @@ _nxedit_edit_array() {
         case "$_act" in
             a)
                 read -rp "    Port number (1-65535): " _port
-                if [[ "$_port" =~ ^[0-9]+$ ]] && (( _port >= 1 && _port <= 65535 )); then
+                if _nx_valid_port "$_port"; then
                     python3 -c "
 import json, sys
 f=sys.argv[1]; k=sys.argv[2]; p=int(sys.argv[3])
@@ -936,7 +907,7 @@ with open(f) as fh: d=json.load(fh)
 arr=list(d.get(k,[]))
 for i,p in enumerate(arr): print(f'{i+1}) {p}')
 " "$_NX_INFO_FILE" "$_key"
-                if [ "$_count" -gt 0 ]; then
+                if [ "$_count" -gt 1 ]; then
                     read -rp "    Delete which number? (1-${_count}): " _idx
                     if [[ "$_idx" =~ ^[0-9]+$ ]] && (( _idx >= 1 && _idx <= _count )); then
                         python3 -c "
@@ -954,13 +925,25 @@ print(removed)
                     else
                         echo -e "    \033[0;31m✘ Invalid selection\033[0m"
                     fi
+                else
+                    echo "Keep at least one port, or use Set all to replace it."
                 fi
                 ;;
             s)
                 read -rp "    Comma-separated port list (e.g. 1080,1081,1082): " _raw
                 if [ -n "$_raw" ]; then
-                    local _json_arr="[$(echo "$_raw" | sed 's/, */,/g')]"
-                    if python3 -c "import json; json.loads('${_json_arr}')" 2>/dev/null; then
+                    local _json_arr
+                    if _json_arr=$(python3 -c '
+import json
+import re
+import sys
+
+items = [p.strip() for p in sys.argv[1].split(",")]
+if not all(re.fullmatch(r"[1-9][0-9]{0,4}", p) and int(p) <= 65535
+           for p in items):
+    sys.exit(1)
+print(json.dumps([int(p) for p in items]))
+' "$_raw"); then
                         _nxedit_json set "$_key" "$_json_arr" && echo -e "    \033[1;32m✔ Updated\033[0m"
                     else
                         echo -e "    \033[0;31m✘ Invalid format\033[0m"
@@ -1012,11 +995,11 @@ else:
                 echo ""
                 local _hname _ip _port _role
                 read -rp "  Hostname (e.g. pr4090-2213): " _hname
-                [ -z "$_hname" ] && { echo -e "  \033[0;31m✘ Cannot be empty\033[0m"; continue; }
+                [[ "$_hname" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || { echo "Invalid hostname"; continue; }
                 read -rp "  IP address: " _ip
                 [[ "$_ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo -e "  \033[0;31m✘ Invalid IP\033[0m"; continue; }
                 read -rp "  SSH port (1-65535): " _port
-                [[ "$_port" =~ ^[0-9]+$ ]] && (( _port >= 1 && _port <= 65535 )) || { echo -e "  \033[0;31m✘ Invalid port\033[0m"; continue; }
+                _nx_valid_port "$_port" || { echo -e "  \033[0;31m✘ Invalid port\033[0m"; continue; }
                 echo ""
                 echo -e "  Role:"
                 echo -e "    \033[1;33m0)\033[0m Gateway  — provides internet access to clients"
@@ -1119,13 +1102,14 @@ print(f'{name}|{ip}|{port}|{role}')
                     read -rp "  Hostname [${_cur_name}]: " _n_name
                     _n_name="${_n_name:-$_cur_name}"
 
+                    [[ "$_n_name" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || { echo "Invalid hostname"; continue; }
                     read -rp "  IP [${_cur_ip}]: " _n_ip
                     _n_ip="${_n_ip:-$_cur_ip}"
                     [[ "$_n_ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo -e "  \033[0;31m✘ Invalid IP\033[0m"; continue; }
 
                     read -rp "  SSH port [${_cur_port}]: " _n_port
                     _n_port="${_n_port:-$_cur_port}"
-                    [[ "$_n_port" =~ ^[0-9]+$ ]] && (( _n_port >= 1 && _n_port <= 65535 )) || { echo -e "  \033[0;31m✘ Invalid port\033[0m"; continue; }
+                    _nx_valid_port "$_n_port" || { echo -e "  \033[0;31m✘ Invalid port\033[0m"; continue; }
 
                     read -rp "  Role (0=gateway 1=client) [${_cur_role}]: " _n_role
                     _n_role="${_n_role:-$_cur_role}"
@@ -1200,8 +1184,9 @@ nxedit() {
             10) _nxedit_edit_array  "NX_GATEWAY_CLIENT_PORTS" "NX_GATEWAY_CLIENT_PORTS" ;;
             11) _nxedit_edit_ssh ;;
             r|R)
+                _nx_load_config || continue
                 echo -e "  \033[30m▸ Reloaded from ${_NX_INFO_FILE}\033[0m"
-                # Also re-source the entire script to refresh bash variables
+
                 ;;
             h|H)
                 echo ""
@@ -1237,7 +1222,6 @@ nxedit() {
 }
 
 _nxgon_gateway() {
-    set +m
     local _ttl_sec="$1"
     local _port="${NX_GATEWAY_SOCKS_PORT:-9999}"
 
@@ -1251,38 +1235,12 @@ _nxgon_gateway() {
         fi
     fi
 
-    _nxg_ensure_local_auth || return 1
-
-    echo -e "\033[1mStarting gateway SOCKS5 proxy...\033[0m"
-
     if _check_port "$_port"; then
-        local _stale_pids
-        _stale_pids=$(ps aux | grep -E "ssh.*-D.*:${_port}" | grep -v grep | awk '{print $2}')
-        if [ -n "$_stale_pids" ]; then
-            printf "  :%-5s \033[1;33m▸ Stale tunnel found, killing...\033[0m\n" "$_port"
-            for _pid in $_stale_pids; do kill "$_pid" 2>/dev/null; done
-            sleep 1
-        fi
-        if _check_port "$_port"; then
-            printf "  :%-5s \033[1;33m▸ Port occupied by unknown process\033[0m\n" "$_port"
-            return 1
-        fi
+        printf 'Port %s is already in use. Choose another port in nxedit.\n' "$_port" >&2
+        return 1
     fi
-
-    printf "  :%-5s \033[30m○ Starting SOCKS5 proxy...\033[0m\n" "$_port"
-
-    exec 3>&2 2>/dev/null
-    ssh -D "0.0.0.0:$_port" -N -f -o ServerAliveInterval=60 \
-        -o StrictHostKeyChecking=no localhost 2>/dev/null
-    exec 2>&3 3>&-
-
-    local _waited=0
-    while [ $_waited -lt 5 ]; do
-        sleep 1; _waited=$(( _waited + 1 ))
-        _check_port "$_port" && break
-    done
-
-    if _check_port "$_port"; then
+    echo -e "\033[1mStarting gateway SOCKS5 proxy...\033[0m"
+    if _nxg_forward "$_ttl_sec" "$_port" -D "127.0.0.1:$_port" localhost; then
         printf "  :%-5s \033[1;32m✔ SOCKS5 ready\033[0m\n" "$_port"
 
         local _http_port="${NX_GATEWAY_HTTP_PORT:-8998}"
@@ -1290,60 +1248,114 @@ _nxgon_gateway() {
             printf "  :%-5s \033[1;33m▸ HTTP port occupied, skipping converter\033[0m\n" "$_http_port"
         else
             printf "  :%-5s \033[30m○ Starting HTTP→SOCKS5 converter...\033[0m\n" "$_http_port"
-            exec 3>&2 2>/dev/null
-            python3 -c '
-import socket, struct, select, threading, sys
-SH, SP = sys.argv[1], int(sys.argv[2])
-def socks5(h, p):
-    s = socket.socket(); s.settimeout(10); s.connect((SH, SP))
-    s.sendall(b"\x05\x01\x00"); s.recv(2)
-    hb = h.encode()
-    s.sendall(b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack(">H", p))
-    r = s.recv(10)
-    if r[1] != 0: raise OSError("refused")
-    s.settimeout(None); return s
-def relay(a, b):
+            _nxg_start _NXG_CONV_PID "$_ttl_sec" python3 -c '
+import select
+import socket
+import struct
+import sys
+import threading
+
+MAX_HEADER = 16384
+SLOTS = threading.BoundedSemaphore(32)
+
+
+def receive(stream: socket.socket, size: int) -> bytes:
+    data = bytearray()
+    while len(data) < size:
+        chunk = stream.recv(size - len(data))
+        if not chunk:
+            raise ConnectionError("Incomplete SOCKS reply")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def connect(stream: socket.socket, host: str, port: int) -> None:
+    stream.sendall(b"\x05\x01\x00")
+    if receive(stream, 2) != b"\x05\x00":
+        raise ConnectionError("SOCKS handshake failed")
+    address = host.encode("idna")
+    request = b"\x05\x01\x00\x03" + bytes([len(address)]) + address
+    stream.sendall(request + struct.pack(">H", port))
+    reply = receive(stream, 4)
+    if reply[:3] != b"\x05\x00\x00":
+        raise ConnectionError("SOCKS request failed")
+    size = {1: 4, 4: 16}.get(reply[3])
+    if reply[3] == 3:
+        size = receive(stream, 1)[0]
+    if not size:
+        raise ConnectionError("Invalid SOCKS reply")
+    receive(stream, size + 2)
+
+
+def relay(client: socket.socket, remote: socket.socket) -> None:
+    peers = {client: remote, remote: client}
+    while True:
+        ready, _, _ = select.select(list(peers), [], [], 30)
+        if not ready:
+            return
+        for stream in ready:
+            data = stream.recv(8192)
+            if not data:
+                return
+            peers[stream].sendall(data)
+
+
+def handle(client: socket.socket, proxy: tuple) -> None:
     try:
-        while True:
-            rr, _, _ = select.select([a, b], [], [], 30)
-            if not rr: break
-            for fd in rr:
-                d = fd.recv(8192)
-                if not d: return
-                (b if fd is a else a).sendall(d)
-    except: pass
-def handle(c):
-    try:
-        c.settimeout(10); d = b""
-        while b"\r\n\r\n" not in d:
-            ch = c.recv(4096)
-            if not ch: return
-            d += ch
-        ln = d.split(b"\r\n")[0].decode()
-        if not ln.startswith("CONNECT "):
-            c.sendall(b"HTTP/1.0 400\r\n\r\n"); return
-        host, port = ln.split(" ")[1].rsplit(":", 1)
-        r = socks5(host, int(port))
-        c.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
-        relay(c, r)
-    except: pass
+        with client:
+            client.settimeout(10)
+            data = bytearray()
+            while b"\r\n\r\n" not in data:
+                chunk = client.recv(4096)
+                if not chunk:
+                    return
+                data.extend(chunk)
+                if len(data) > MAX_HEADER:
+                    client.sendall(b"HTTP/1.0 431\r\n\r\n")
+                    return
+            header, _, pending = data.partition(b"\r\n\r\n")
+            line = header.split(b"\r\n", 1)[0].decode().split()
+            if len(line) != 3 or line[0] != "CONNECT":
+                client.sendall(b"HTTP/1.0 400\r\n\r\n")
+                return
+            host, _, port = line[1].rpartition(":")
+            if not host or not port.isdecimal() or not 1 <= int(port) <= 65535:
+                client.sendall(b"HTTP/1.0 400\r\n\r\n")
+                return
+            with socket.create_connection(proxy, timeout=10) as remote:
+                connect(remote, host, int(port))
+                client.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+                if pending:
+                    remote.sendall(pending)
+                relay(client, remote)
+    except (OSError, ValueError):
+        # Individual disconnects must not take down the listener.
+        return
     finally:
-        try: c.close()
-        except: pass
-srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("0.0.0.0", int(sys.argv[3]))); srv.listen(32)
-while True:
-    try:
-        cl, _ = srv.accept()
-        threading.Thread(target=handle, args=(cl,), daemon=True).start()
-    except: break
-' 127.0.0.1 "$_port" "$_http_port" &
-            _NXG_CONV_PID="$!"; exec 2>&3 3>&-; disown "$_NXG_CONV_PID" 2>/dev/null
+        SLOTS.release()
+
+
+if __name__ == "__main__":
+    socks_address = (sys.argv[1], int(sys.argv[2]))
+    with socket.socket() as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", int(sys.argv[3])))
+        server.listen(32)
+        while True:
+            connection, _ = server.accept()
+            if SLOTS.acquire(blocking=False):
+                threading.Thread(
+                    target=handle, args=(connection, socks_address), daemon=True
+                ).start()
+            else:
+                connection.close()
+' 127.0.0.1 "$_port" "$_http_port"
             sleep 1
-            if _check_port "$_http_port"; then
+            if kill -0 "$_NXG_CONV_PID" 2>/dev/null && _check_port "$_http_port"; then
                 printf "  :%-5s \033[1;32m✔ HTTP proxy ready\033[0m\n" "$_http_port"
             else
                 printf "  :%-5s \033[1;33m▸ Converter failed, 'http' mode unavailable\033[0m\n" "$_http_port"
+                _nxg_stop "$_NXG_CONV_PID"
                 _NXG_CONV_PID=""
             fi
         fi
@@ -1351,25 +1363,23 @@ while True:
         export NXG_ACTIVE=1
         export NXG_MODE="gateway"
         export NXG_PORT="$_port"
-        export NXG_GATEWAY="$(hostname)"
+        NXG_GATEWAY="$(hostname)"
+        export NXG_GATEWAY
 
-        trap 'nxgoff >/dev/null 2>&1' EXIT
-
-        _nx_spawn_ttl "$_ttl_sec" "$_port" "Gateway"
+        _nxg_install_cleanup
 
         echo ""
         echo -e "\033[1;32m✔ Gateway active\033[0m"
-        echo -e "  SOCKS5:   \033[1;36msocks5h://0.0.0.0:${_port}\033[0m    (curl/pip/conda)"
-        [ -n "$_NXG_CONV_PID" ] && echo -e "  HTTP:     \033[1;36mhttp://0.0.0.0:${_http_port}\033[0m      (npm/npx)"
-        echo -e "  Clients:  \033[30mRun 'nxgon [socks5h|http]' on h100-1 / h200-1\033[0m"
+        echo -e "  SOCKS5:   \033[1;36msocks5h://127.0.0.1:${_port}\033[0m    (curl/pip/conda)"
+        [ -n "$_NXG_CONV_PID" ] && echo -e "  HTTP:     \033[1;36mhttp://127.0.0.1:${_http_port}\033[0m      (npm/npx)"
+        echo -e "  Clients:  \033[30mRun 'nxgon [socks5h|http]' on a configured client\033[0m"
     else
-        echo -e "\033[0;31m✘ Failed to start gateway SOCKS5 proxy\033[0m"
+        echo 'Gateway start failed. Check that ssh localhost works with a verified host key.' >&2
         return 1
     fi
 }
 
 _nxgon_client() {
-    set +m
     local _ttl_sec="$1" _mode="${2:-http}"
     if [ -n "$NXG_ACTIVE" ] && [ "$NXG_MODE" = "client" ]; then
         if _check_port "${NXG_PORT:-0}" && _check_net; then
@@ -1381,6 +1391,7 @@ _nxgon_client() {
         fi
     fi
 
+    local _k _gw_name _cp
     local _gateways=()
     for _k in "${!NX_SERVER_ROLE[@]}"; do
         [ "${NX_SERVER_ROLE[$_k]}" = "0" ] && _gateways+=("$_k")
@@ -1391,17 +1402,13 @@ _nxgon_client() {
         return 1
     fi
 
-    _nxg_ensure_key || return 1
-
     local _target_port
     if [ "$_mode" = "http" ]; then
         _target_port="${NX_GATEWAY_HTTP_PORT:-8998}"
     else
         _target_port="${NX_GATEWAY_SOCKS_PORT:-9999}"
     fi
-    local _client_ports=()
-    [ -n "$NX_GATEWAY_CLIENT_PORTS" ] && _client_ports=("${NX_GATEWAY_CLIENT_PORTS[@]}") || \
-        _client_ports=(9998 9997 9996 9995)
+    local _client_ports=("${NX_GATEWAY_CLIENT_PORTS[@]}")
 
     echo -e "\033[1mConnecting to gateway...\033[0m"
 
@@ -1413,19 +1420,12 @@ _nxgon_client() {
         printf "\n  \033[1;36m▸ Gateway: %-15s  (%s)\033[0m\n" "$_gw_name" "$_gw_addr"
 
         if ! _nxg_check_remote "$_gw_ip" "$_gw_ssh_port"; then
-            echo -e "  \033[1;33m▸ Key auth failed, trying ssh-copy-id...\033[0m"
-            if ! _nxg_try_copy_id "$_gw_ip" "$_gw_ssh_port"; then
-                _nx_hint_cmd "ssh-copy-id -p ${_gw_ssh_port} ${NX_SSH_USER}@${_gw_ip}"
-                continue
-            fi
-            if ! _nxg_check_remote "$_gw_ip" "$_gw_ssh_port"; then
-                echo -e "  \033[0;31m✘ Still cannot connect\033[0m"
-                continue
-            fi
+            echo 'Verify the gateway host key and configure SSH key login first.' >&2
+            continue
         fi
 
         local _remote_ok=0
-        if ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
+        if ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
                 -p "$_gw_ssh_port" "${NX_SSH_USER}@${_gw_ip}" \
                 "ss -lnt 2>/dev/null | grep -q ':${_target_port} '" 2>/dev/null; then
             _remote_ok=1
@@ -1456,20 +1456,9 @@ _nxgon_client() {
         found_port="$suggest_port"
         printf "  :%-5s \033[30m○ Establishing SSH forward...\033[0m\n" "$found_port"
 
-        exec 3>&2 2>/dev/null
-        ssh -N -f -L "${found_port}:127.0.0.1:${_target_port}" \
-            -o ServerAliveInterval=60 -o StrictHostKeyChecking=no \
-            -o ExitOnForwardFailure=yes \
-            -p "$_gw_ssh_port" "${NX_SSH_USER}@${_gw_ip}" 2>/dev/null
-        exec 2>&3 3>&-
-
-        local _waited=0
-        while [ $_waited -lt 5 ]; do
-            sleep 1; _waited=$(( _waited + 1 ))
-            _check_port "$found_port" && break
-        done
-
-        if ! _check_port "$found_port"; then
+        if ! _nxg_forward "$_ttl_sec" "$found_port" \
+            -L "127.0.0.1:${found_port}:127.0.0.1:${_target_port}" \
+            -p "$_gw_ssh_port" "${NX_SSH_USER}@${_gw_ip}"; then
             printf "  :%-5s \033[0;31m✘ Tunnel failed\033[0m\n" "$found_port"
             continue
         fi
@@ -1490,21 +1479,13 @@ _nxgon_client() {
         if [ "$_test_ok" -eq 1 ]; then
             printf "  :%-5s \033[1;32m✔ Tunnel ready\033[0m\n" "$found_port"
 
-            export _OLD_HTTP_PROXY="$http_proxy"
-            export _OLD_HTTPS_PROXY="$https_proxy"
-            export _OLD_ALL_PROXY="$ALL_PROXY"
+            _nx_set_proxy gateway "$_pxy"
             export NXG_ACTIVE=1
             export NXG_MODE="client"
             export NXG_PORT="$found_port"
             export NXG_GATEWAY="$_gw_name"
             export NXG_PROXY_MODE="$_mode"
-            export http_proxy="$_pxy"
-            export https_proxy="$_pxy"
-            export ALL_PROXY="$_pxy"
-
-            trap 'nxgoff >/dev/null 2>&1' EXIT
-
-            _nx_spawn_ttl "$_ttl_sec" "$found_port" "Client"
+            _nxg_install_cleanup
 
             echo ""
             echo -e "\033[1;32m✔ Gateway connected\033[0m"
@@ -1514,7 +1495,8 @@ _nxgon_client() {
             return 0
         else
             printf "  :%-5s \033[1;33m▸ Tunnel up but proxy unreachable\033[0m\n" "$found_port"
-            _kill_ssh_tunnel "$found_port"
+            _nxg_stop "$_NXG_SSH_PID"
+            _NXG_SSH_PID=""
         fi
     done
 
@@ -1523,7 +1505,7 @@ _nxgon_client() {
 }
 
 nxgon() {
-    local _hostname _role _ttl_raw="" _mode="http"
+    local _arg _hostname _role _ttl_raw="" _mode="http"
 
     for _arg in "$@"; do
         case "$_arg" in
@@ -1535,7 +1517,7 @@ nxgon() {
     done
 
     _hostname="$(hostname)"
-    _role="${NX_SERVER_ROLE[$_hostname]}"
+    _role="${NX_SERVER_ROLE[$_hostname]:-}"
 
     if [ -z "$_role" ]; then
         echo -e "\033[0;31m✘ Host '${_hostname}' not in NX_SERVER_SSH_PORTS\033[0m"
@@ -1557,46 +1539,28 @@ nxgon() {
 }
 
 nxgoff() {
-    local _was_active="no"
-    local _mode="${NXG_MODE}"
-    local _port="${NXG_PORT}"
-
-    _nx_kill_ttl "nxgon"
-    [ -n "$_NXG_CONV_PID" ] && kill "$_NXG_CONV_PID" 2>/dev/null
+    local _mode="${NXG_MODE:-}"
+    _nxg_stop "$_NXG_CONV_PID"
+    _nxg_stop "$_NXG_SSH_PID"
     _NXG_CONV_PID=""
+    _NXG_SSH_PID=""
 
     if [ -z "$NXG_ACTIVE" ]; then
         echo -e "\033[30m▸ No active gateway tunnel\033[0m"
         return 0
     fi
 
-    _was_active="yes"
-
     if [ "$_mode" = "client" ]; then
-        if [ -n "$http_proxy" ]; then
-            if [ -n "$_OLD_HTTP_PROXY" ]; then
-                export http_proxy="$_OLD_HTTP_PROXY"
-                export https_proxy="$_OLD_HTTPS_PROXY"
-                export ALL_PROXY="$_OLD_ALL_PROXY"
-            else
-                unset http_proxy https_proxy ALL_PROXY
-            fi
-        fi
-        unset _OLD_HTTP_PROXY _OLD_HTTPS_PROXY _OLD_ALL_PROXY
+        _nx_set_proxy gateway ""
     fi
-
-    if [ -n "$_port" ]; then
-        _kill_ssh_tunnel "$_port"
+    if [[ -n "${_NXG_EXIT_TRAP:-}" && $(trap -p EXIT) == "${_NXG_EXIT_TRAP:-}" ]]; then
+        trap - EXIT
     fi
+    _NXG_EXIT_TRAP=""
 
-    _nx_clean_hist
-    trap - EXIT
+    NXG_ACTIVE="" NXG_MODE="" NXG_PORT="" NXG_GATEWAY="" NXG_PROXY_MODE=""
 
-    unset NXG_ACTIVE NXG_MODE NXG_PORT NXG_GATEWAY NXG_PROXY_MODE
-
-    if [ "$_was_active" = "yes" ]; then
-        echo -e "\033[1;35m✔ Gateway tunnel cleared (mode: ${_mode})\033[0m"
-    fi
+    echo -e "\033[1;35m✔ Gateway tunnel cleared (mode: ${_mode})\033[0m"
 }
 
 nxhelp() {
@@ -1610,8 +1574,8 @@ nxhelp() {
     printf "  ${C_B}%-11s %-18s %s${C_R}\n" "Command" "Arguments" "Description"
     echo -e "$DIV"
     printf "  ${C_CYN}❯${C_R} %-10s %-18s %s\n" "nxpon"   "[mode] [ttl]"     "Start proxy; ttl: 4/4h/30m/600s/a (default 12h)"
-    printf "  ${C_CYN}❯${C_R} %-10s %-18s %s\n" "nxpoff"  "-"                "Stop proxy and clean history"
-    printf "  ${C_CYN}❯${C_R} %-10s %-18s %s\n" "nxgon"   "[ttl]"            "Gateway SOCKS5 or connect to one; ttl same as above"
+    printf "  ${C_CYN}❯${C_R} %-10s %-18s %s\n" "nxpoff"  "-"                "Restore proxy settings; stop local SSH on your PC"
+    printf "  ${C_CYN}❯${C_R} %-10s %-18s %s\n" "nxgon"   "[mode] [ttl]"     "Start the gateway or connect as a client"
     printf "  ${C_CYN}❯${C_R} %-10s %-18s %s\n" "nxgoff"  "-"                "Stop gateway tunnel and clear proxy"
     printf "  ${C_CYN}❯${C_R} %-10s %-18s %s\n" "nxmon"   "<rport> [lport] [ttl]" "Set port mapping and print local SSH command"
     printf "  ${C_CYN}❯${C_R} %-10s %-18s %s\n" "nxmoff"  "-"                "Clear port mapping"
