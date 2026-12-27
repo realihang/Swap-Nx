@@ -44,7 +44,7 @@ _test_url="${_test_url:-https://www.google.com}"
 echo ""
 echo -e "\033[1;37m═══ 隧道存活时间（TTL）═══\033[0m"
 echo -e "\033[30m  所有 SSH 隧道的默认存活时间，届时自动关闭\033[0m"
-echo -e "\033[30m  启动时可通过参数覆盖: nxpon 30m, nxgon 4, nxmon a（不限时）\033[0m"
+echo -e "\033[30m  启动时可通过参数覆盖: nxpon 30m, nxgon 4, nxmon 8888 a（不限时）\033[0m"
 read -rp "  默认 TTL 小时数 [12]: " _ttl_hours
 _ttl_hours="${_ttl_hours:-12}"
 
@@ -52,7 +52,7 @@ _ttl_hours="${_ttl_hours:-12}"
 echo ""
 echo -e "\033[1;37m═══ 跳板网关配置（Swap-Nx Gateway）═══\033[0m"
 echo -e "\033[30m  网关模式：在当前机器上启动 SOCKS5 + HTTP 代理，其他机器通过 SSH 转发接入\033[0m"
-echo -e "\033[30m  客户端模式：通过跳板机连接外网（109/112 → 108 → Internet）\033[0m"
+echo -e "\033[30m  客户端模式：通过跳板机连接外网\033[0m"
 
 read -rp "  网关 SOCKS5 端口 [9999]: " _gw_socks
 _gw_socks="${_gw_socks:-9999}"
@@ -63,7 +63,7 @@ _gw_http="${_gw_http:-8998}"
 read -rp "  客户端转发候选端口，空格分隔 [9998 9997 9996 9995]: " _gw_client_raw
 _gw_client_raw="${_gw_client_raw:-9998 9997 9996 9995}"
 
-read -rp "  网关连通性测试 URL（用百度避免翻墙检测）[https://www.baidu.com]: " _gw_test_url
+read -rp "  网关连通性测试 URL[https://www.baidu.com]: " _gw_test_url
 _gw_test_url="${_gw_test_url:-https://www.baidu.com}"
 
 # ═══ 服务器配置 ═══
@@ -75,7 +75,7 @@ echo -e "\033[30m         1 = 客户端 (Client)，通过跳板机联网（默�
 echo -e "\033[30m  留空主机名结束输入\033[0m"
 echo ""
 
-declare -a _svr_names _svr_ips _svr_ports _svr_roles
+_servers=()
 while true; do
     read -rp "  主机名（留空结束）: " _name
     [ -z "$_name" ] && break
@@ -88,7 +88,7 @@ while true; do
 
     read -rp "  ${_name} 的 SSH 端口 [22]: " _port
     _port="${_port:-22}"
-    if [[ ! "$_port" =~ ^[0-9]+$ ]] || (( _port < 1 || _port > 65535 )); then
+    if [[ ! "$_port" =~ ^[1-9][0-9]{0,4}$ ]] || (( _port > 65535 )); then
         echo -e "  \033[0;31m✘ 端口无效，请重新输入\033[0m"
         continue
     fi
@@ -98,12 +98,9 @@ while true; do
     _role="${_role:-1}"
     [[ "$_role" =~ ^[01]$ ]] || { echo -e "  \033[0;31m✘ 角色无效（请输入 0 或 1）\033[0m"; continue; }
 
-    _svr_names+=("$_name")
-    _svr_ips+=("$_ip")
-    _svr_ports+=("$_port")
-    _svr_roles+=("$_role")
+    _servers+=("$_name" "$_ip" "$_port" "$_role")
 
-    local _role_str="Client"
+    _role_str="Client"
     [ "$_role" = "0" ] && _role_str="Gateway"
     echo -e "  \033[1;32m✔ 已记录: ${_name} → ${_ip}:${_port} [${_role_str}]\033[0m"
 done
@@ -112,47 +109,100 @@ done
 echo ""
 echo -e "\033[1m正在生成配置文件...\033[0m"
 
-_py_servers=""
-for (( _i=0; _i<${#_svr_names[@]}; _i++ )); do
-    _py_servers="${_py_servers}servers[\"${_svr_names[$_i]}\"] = [\"${_svr_ips[$_i]}:${_svr_ports[$_i]}\", ${_svr_roles[$_i]}]"$'\n'
-done
-
-python3 << PYEOF
+# Keep user input separate from Python source, including quotes in paths and URLs.
+if ! python3 - "$NX_INFO_FILE" "$_user" "$_proxy_host" "$_proxy_port" \
+    "$_ports_raw" "$_test_url" "$_ttl_hours" "$_gw_socks" "$_gw_http" \
+    "$_gw_client_raw" "$_gw_test_url" "${_servers[@]}" <<'PYEOF'
+import ipaddress
 import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
 
-servers = {}
-${_py_servers}
 
-d = {
-    "NX_SSH_USER": "$_user",
-    "NX_LOCAL_PROXY_HOST": "$_proxy_host",
-    "NX_LOCAL_PROXY_PORT": "$_proxy_port",
-    "NX_PROXY_PORTS": [int(p) for p in "$_ports_raw".split()],
-    "NX_TEST_URL": "$_test_url",
-    "NX_DEFAULT_TTL_HOURS": ${_ttl_hours},
-    "NX_GATEWAY_SOCKS_PORT": ${_gw_socks},
-    "NX_GATEWAY_HTTP_PORT": ${_gw_http},
-    "NX_GATEWAY_CLIENT_PORTS": [int(p) for p in "$_gw_client_raw".split()],
-    "NX_GATEWAY_TEST_URL": "$_gw_test_url",
-    "NX_SERVER_SSH_PORTS": servers
-}
+def port(raw: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,5}", raw) or not 1 <= int(raw) <= 65535:
+        raise ValueError("Expected a port in 1..65535")
+    return int(raw)
 
-with open("$NX_INFO_FILE", "w") as f:
-    json.dump(d, f, indent=4, ensure_ascii=False)
-    f.write("\n")
+
+def ports(raw: str) -> list:
+    if not raw.split():
+        raise ValueError("Expected one or more ports")
+    return [port(item) for item in raw.split()]
+
+
+def write_config(path: Path, data: dict) -> None:
+    stream = tempfile.NamedTemporaryFile(
+        "w", dir=path.parent, encoding="utf-8", delete=False
+    )
+    try:
+        with stream:
+            json.dump(data, stream, indent=4, ensure_ascii=False)
+            stream.write("\n")
+        os.replace(stream.name, path)
+    finally:
+        if os.path.exists(stream.name):
+            os.unlink(stream.name)
+
+
+try:
+    (
+        filename, user, host, proxy_port, candidates, url, hours,
+        socks, http, forwards, gateway_url, *entries,
+    ) = sys.argv[1:]
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", user):
+        raise ValueError("Invalid SSH username")
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", host):
+        raise ValueError("Invalid proxy host")
+    if not re.fullmatch(r"[0-9]{1,9}", hours):
+        raise ValueError("TTL must be a non-negative integer in hours")
+    for address in (url, gateway_url):
+        parsed = urlsplit(address)
+        if (
+            not address.isprintable()
+            or parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+        ):
+            raise ValueError("Expected an HTTP(S) URL")
+
+    servers = {}
+    for i in range(0, len(entries), 4):
+        name, ip, ssh_port, role = entries[i:i + 4]
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name):
+            raise ValueError("Invalid server name")
+        address = f"{ipaddress.IPv4Address(ip)}:{port(ssh_port)}"
+        servers[name] = [address, int(role)]
+
+    write_config(Path(filename), {
+        "NX_SSH_USER": user,
+        "NX_LOCAL_PROXY_HOST": host,
+        "NX_LOCAL_PROXY_PORT": port(proxy_port),
+        "NX_PROXY_PORTS": ports(candidates),
+        "NX_TEST_URL": url,
+        "NX_DEFAULT_TTL_HOURS": int(hours),
+        "NX_GATEWAY_SOCKS_PORT": port(socks),
+        "NX_GATEWAY_HTTP_PORT": port(http),
+        "NX_GATEWAY_CLIENT_PORTS": ports(forwards),
+        "NX_GATEWAY_TEST_URL": gateway_url,
+        "NX_SERVER_SSH_PORTS": servers,
+    })
+except (ValueError, OSError) as exc:
+    sys.exit(f"Configuration error: {exc}")
 PYEOF
-
-if [ $? -ne 0 ]; then
+then
     echo -e "\033[0;31m✘ 配置文件生成失败\033[0m" >&2
     exit 1
 fi
 
-chmod 600 "$NX_INFO_FILE"
 echo -e "\033[1;32m✔ 配置文件已生成: $NX_INFO_FILE\033[0m"
-echo -e "\033[30m  权限: $(ls -la "$NX_INFO_FILE" | awk '{print $1, $3, $4}')\033[0m"
+echo -e "\033[30m  权限: $(stat -c '%A %U %G' "$NX_INFO_FILE")\033[0m"
 echo ""
 echo -e "\033[1;37m下一步:\033[0m"
-echo -e "  1. 将 swapnx.sh 复制到 ~/.script/ 目录"
+echo -e "  1. 确认 swapnx.sh 和 nx_info.json 位于同一目录"
 echo -e "  2. 在 ~/.bashrc 中添加: source ~/.script/swapnx.sh"
 echo -e "  3. 重新登录或执行: source ~/.bashrc"
 echo -e "  4. 输入 nxstatus 查看系统状态"
